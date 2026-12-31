@@ -2,6 +2,7 @@
 """iPhone Tools - a 3uTools-style GTK4/libadwaita front-end for libimobiledevice."""
 
 import glob
+import json
 import math
 import os
 import plistlib
@@ -261,12 +262,19 @@ def read_device(udid):
     # on iOS 26 (one of its internal keys is slow), while single keys answer in ~0.2-1 s.
     d["disk"] = {}
     for domain, key in [("com.apple.disk_usage", "TotalDiskCapacity"), ("com.apple.disk_usage", "TotalDataCapacity"),
-                        ("com.apple.disk_usage", "TotalDataAvailable"), ("com.apple.disk_usage", "TotalSystemCapacity"),
+                        ("com.apple.disk_usage", "TotalSystemCapacity"),
                         ("com.apple.disk_usage.factory", "PhotoUsage")]:
         rc, out, _ = run(["ideviceinfo", "-u", udid, "-q", domain, "-k", key], timeout=6)
         value = out.decode(errors="replace").strip()
         if rc == 0 and value.isdigit():
             d["disk"][key] = value
+    # Free space comes from the phone's file system: TotalDataAvailable can be wildly off
+    # (39.9 GB reported on a full iPhone, iOS 26.3), while this matches Settings.
+    rc, out, _ = run(["afcclient", "-u", udid, "devinfo"], timeout=6)
+    try:
+        d["disk"]["FreeBytes"] = str(int(json.loads(out)["FSFreeBytes"])) if rc == 0 else ""
+    except (ValueError, KeyError, TypeError):
+        d["disk"]["FreeBytes"] = ""
     rc, out, _ = run(["idevicediagnostics", "-u", udid, "ioregentry", "AppleSmartBattery"])
     try:
         p = plistlib.loads(out) if rc == 0 and out else {}
@@ -1558,12 +1566,19 @@ class Window(Adw.ApplicationWindow):
 
         # storage — same maths as iPhone Settings > General > iPhone Storage
         total = num(dk, "TotalDiskCapacity") or num(dk, "TotalDataCapacity")
-        free = num(dk, "TotalDataAvailable")
+        free = num(dk, "FreeBytes")
         system = num(dk, "TotalSystemCapacity") or max(total - num(dk, "TotalDataCapacity"), 0)
         photos = num(dk, "PhotoUsage") or num(dk, "CameraUsage")
         data_used = max(num(dk, "TotalDataCapacity") - free, 0)
         apps = max(data_used - photos, 0)
-        if total:
+        if total and not dk.get("FreeBytes"):
+            self.cap_chip.set_label(f"{round(total / 1e9)} GB")
+            self.g_store.animate_to(0, GREY)
+            self.store_sub.set_label("Not available")
+            self.sbar.animate([])
+            for lbl in self.legend_vals.values():
+                lbl.set_label("—")
+        elif total:
             used = total - free
             self.cap_chip.set_label(f"{round(total / 1e9)} GB")
             self.g_store.animate_to(used / total, BLUE if used / total < 0.8 else ORANGE if used / total < 0.92 else RED)
@@ -1745,10 +1760,10 @@ class Window(Adw.ApplicationWindow):
         free = shutil.disk_usage(os.path.expanduser("~")).free
         dk = self.data["disk"]
         try:
-            used = int(dk.get("TotalDataCapacity", 0)) - int(dk.get("TotalDataAvailable", 0))
-        except ValueError:
-            used = 0
-        body = (f"A backup of about {gb(used)} will be saved to “{BACKUP_DIR}” (after the first one, only "
+            size = f" of at most {gb(int(dk['TotalDataCapacity']) - int(dk['FreeBytes']))}"
+        except (KeyError, ValueError):
+            size = ""
+        body = (f"A backup{size} will be saved to “{BACKUP_DIR}” (after the first one, only "
                 f"changes are copied). You have {gb(free)} free on this PC.\n\n"
                 "Keep the iPhone plugged in and unlocked until it finishes. If it asks for your passcode, enter it.")
         self.confirm("Back up iPhone?", body, "Start backup", self._start_backup)

@@ -99,7 +99,8 @@ def run(args, timeout=20):
 
 
 def gb(n):
-    return f"{int(n) / 1e9:.1f} GB"
+    n = int(n)
+    return f"{n / 1e9:.1f} GB" if n >= 1e9 or n <= 0 else f"{n / 1e6:.0f} MB"
 
 
 def stagger_reveal(revealers, step_ms=110):
